@@ -1,0 +1,625 @@
+# =============================================================================
+# IA-FOSS — PRODUCTION compose (public, docker-hostable instance).
+#
+# Builds the three app images (api / web / web-engine) and runs them with the
+# backing data plane (postgres, redis, garage) + the pywb replay process, behind
+# a Caddy reverse proxy that terminates THREE DISTINCT origins (CONTRACT §5):
+#   APP  → apps/web (Next.js)        REPLAY → pywb        DOWNLOAD → apps/api
+#
+# This is the production counterpart to docker-compose.yml (the dev data plane);
+# it does not replace it. Run from this directory with an operator-supplied .env:
+#   cp .env.prod.example .env && edit .env
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# Secrets come from .env (env interpolation) — nothing sensitive is committed.
+# Required/served vars and the three DNS names are documented in deploy/README.md.
+# =============================================================================
+name: ia-foss-prod
+
+# ---- shared env anchors ------------------------------------------------------
+x-items-db-url: &items-db-url
+  DATABASE_URL: postgresql://${POSTGRES_USER:-ia}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ia}?schema=public
+
+services:
+  # --------------------------------------------------------------------------
+  # Backing data plane (internal only — never published to the host/internet).
+  # --------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ia}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-ia}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ia}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  # OPTIONAL on-box object store. Disabled by default: point S3_* at an external
+  # S3 provider (the recommended path for durability). Bring Garage up only for a
+  # self-contained local run/smoke test:  `docker compose --profile local-storage ...`
+  # and then set S3_ENDPOINT=http://garage:3900 in .env. Single-node RF=1 (no
+  # redundancy) — not for real data without the backup job; edit garage.toml and set
+  # a fresh rpc_secret/admin_token (openssl rand -hex 32) before any trusted use.
+  garage:
+    image: dxflrs/garage:v1.0.1
+    restart: unless-stopped
+    profiles: ["local-storage"]
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - garage-meta:/var/lib/garage/meta
+      - garage-data:/var/lib/garage/data
+    networks: [backend]
+
+  # --------------------------------------------------------------------------
+  # REPLAY origin upstream — pywb rewritten content (isolated, cross-site).
+  # Caddy pins a host-locked CSP + strips CORS reflection in front of this.
+  # --------------------------------------------------------------------------
+  pywb:
+    # 2.11.0 — the version CONTRACT §5 is source-verified against (the dev docker-compose.yml
+    # pins the same tag).
+    image: webrecorder/pywb:2.11.0
+    restart: unless-stopped
+    volumes:
+      - ./pywb-config.yaml:/webarchive/config.yaml:ro
+      # Our own pages for pywb's messages (e.g. an address that is not in the archive).
+      - ./pywb-templates:/webarchive/templates:ro
+      - pywb-collections:/webarchive/collections
+      # No WARC volume here: pywb reads capture bytes from the web-engine's internal byte feed
+      # (pywb-config.yaml `archive_paths`), which works for both the local volume and S3.
+    # The `web` collection's index is the web-engine's /internal/cdx (RemoteIndexSource), so start
+    # order follows it (lazy query — pywb still boots if web-engine is briefly unavailable).
+    depends_on:
+      - web-engine
+    networks: [backend]
+
+  # --------------------------------------------------------------------------
+  # One-shot schema migrations. The app images deliberately do NOT migrate on
+  # boot; these run once against Postgres and exit. The app services gate on them
+  # via `condition: service_completed_successfully`, so a failed migration keeps
+  # the app from starting against a half-built schema. Both build the `migrate`
+  # target of their engine's Dockerfile (which carries the migration tooling the
+  # slim runtimes omit). Re-running is idempotent (both tools no-op when current).
+  # --------------------------------------------------------------------------
+  migrate-items:
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+      target: migrate
+    image: ia-foss/api-migrate:${IA_IMAGE_TAG:-latest}
+    restart: "no"
+    environment:
+      <<: *items-db-url
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [backend]
+
+  migrate-web:
+    build:
+      context: ../../services/web
+      dockerfile: Dockerfile
+      target: migrate
+    image: ia-foss/web-engine-migrate:${IA_IMAGE_TAG:-latest}
+    restart: "no"
+    environment:
+      IA_FOSS_WEB_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ia}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ia}
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [backend]
+
+  # One-shot blob copy: local `blobs` volume -> the S3 bucket, for switching an
+  # instance that already has files to IA_BLOB_BACKEND=s3. NOT part of `up` (profile
+  # "tools"); run it by hand. Dry run by default, never deletes locally, re-runnable:
+  #   docker compose -f docker-compose.prod.yml --profile tools run --rm migrate-blobs
+  #   docker compose -f docker-compose.prod.yml --profile tools run --rm migrate-blobs --apply
+  # Reuses the migrate image (it carries tsx + the scripts the slim runtime omits).
+  migrate-blobs:
+    profiles: ["tools"]
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+      target: migrate
+    image: ia-foss/api-migrate:${IA_IMAGE_TAG:-latest}
+    restart: "no"
+    entrypoint: ["pnpm", "--filter", "@ia-foss/api", "exec", "tsx", "scripts/migrate-blobs-to-s3.ts"]
+    command: []
+    environment:
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://garage:3900}
+      S3_REGION: ${S3_REGION:-garage}
+      S3_BUCKET: ${S3_BUCKET:-ia-foss}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      IA_BLOB_DIR: /data/blobs
+    volumes:
+      - blobs:/data/blobs
+    networks: [backend]
+
+  # Create the first administrator (sign-up is closed in self-host mode, and nobody can grant roles
+  # before an admin exists). Run by hand; prints a generated password once:
+  #   docker compose -f docker-compose.prod.yml --profile tools run --rm create-admin you@example.org
+  # Also changes an existing account's role (`--role moderator`) or password (`--reset-password`).
+  create-admin:
+    profiles: ["tools"]
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+      target: migrate
+    image: ia-foss/api-migrate:${IA_IMAGE_TAG:-latest}
+    restart: "no"
+    entrypoint: ["pnpm", "--filter", "@ia-foss/api", "exec", "tsx", "scripts/create-admin.ts"]
+    command: []
+    environment:
+      <<: *items-db-url
+      IA_NEW_PASSWORD: ${IA_NEW_PASSWORD:-}
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [backend]
+
+  # One-shot WARC copy: the local `warc` volume -> the S3 bucket, for switching an instance that
+  # already has web captures to IA_WARC_BACKEND=s3. NOT part of `up`; run it by hand. Lists by
+  # default, never deletes locally, re-runnable:
+  #   docker compose -f docker-compose.prod.yml --profile tools run --rm migrate-warcs
+  #   docker compose -f docker-compose.prod.yml --profile tools run --rm migrate-warcs --apply
+  migrate-warcs:
+    profiles: ["tools"]
+    image: ia-foss/web-engine:${IA_IMAGE_TAG:-latest}
+    restart: "no"
+    entrypoint: ["python", "-m", "ia_foss_web.warcstore"]
+    command: []
+    environment:
+      IA_FOSS_WEB_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ia}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ia}
+      IA_FOSS_WEB_WARC_STORE_DIR: /data/warc
+      IA_WARC_BACKEND: s3
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://garage:3900}
+      S3_REGION: ${S3_REGION:-garage}
+      S3_BUCKET: ${S3_BUCKET:-ia-foss}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+    volumes:
+      - warc:/data/warc:ro
+    networks: [backend]
+
+  # --------------------------------------------------------------------------
+  # ITEMS engine (TypeScript / Fastify). Internal API for apps/web AND the
+  # browser-facing DOWNLOAD origin (forced attachment + nosniff on /download).
+  # --------------------------------------------------------------------------
+  api:
+    # A stop (deploy, restart) lets a running import put itself back in the queue.
+    stop_grace_period: 30s
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+      target: runtime
+    image: ia-foss/api:${IA_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      <<: *items-db-url
+      PORT: "8080"
+      REDIS_URL: redis://redis:6379
+      IA_MODE: ${IA_MODE:-public}
+      IA_ORIGIN_ISOLATION: ${IA_ORIGIN_ISOLATION:-site}
+      # Whose word the API takes for "which visitor is this": our own services on the internal
+      # network (the edge proxy, the web app). Needed for per-visitor rate limits and view counts.
+      IA_TRUSTED_PROXIES: ${IA_TRUSTED_PROXIES:-${IA_BACKEND_SUBNET:-172.30.250.0/24}}
+      # Public URLs (link generation + the public-mode 3-origin check in @ia-foss/core).
+      IA_BASE_URL: ${IA_BASE_URL:?set IA_BASE_URL}
+      IA_REPLAY_BASE_URL: ${IA_REPLAY_BASE_URL:?set IA_REPLAY_BASE_URL}
+      IA_DOWNLOAD_BASE_URL: ${IA_DOWNLOAD_BASE_URL:?set IA_DOWNLOAD_BASE_URL}
+      IA_AUTH_SECRET: ${IA_AUTH_SECRET:?set IA_AUTH_SECRET}
+      # WARC files uploaded to items by trusted accounts are shown in the web archive: where it is,
+      # and the secret both sides share (set the same IA_FOSS_INTERNAL_TOKEN for web-engine).
+      IA_WEB_BASE_URL: http://web-engine:8081
+      IA_FOSS_INTERNAL_TOKEN: ${IA_FOSS_INTERNAL_TOKEN:-}
+      # Object storage (Garage by default; point at any S3 provider via .env).
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://garage:3900}
+      S3_REGION: ${S3_REGION:-garage}
+      S3_BUCKET: ${S3_BUCKET:-ia-foss}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      # Where ITEMS payloads live: `local` = the `blobs` volume below (default); `s3` = the bucket
+      # above (IA_BLOB_DIR is then only the staging area for in-flight uploads).
+      IA_BLOB_BACKEND: ${IA_BLOB_BACKEND:-local}
+      IA_BLOB_DIR: /data/blobs
+      # Derive: the API ENQUEUES a derive job after each original upload (best-effort; a Redis
+      # outage never fails the upload). The `worker` service below consumes the queue.
+      IA_DERIVE_ENABLED: "1"
+      # Quotas (public mode).
+      IA_QUOTA_STORAGE_BYTES: ${IA_QUOTA_STORAGE_BYTES:-0}
+      IA_QUOTA_UPLOAD_BYTES: ${IA_QUOTA_UPLOAD_BYTES:-10737418240}
+      IA_QUOTA_CRAWL_PAGES: ${IA_QUOTA_CRAWL_PAGES:-5000}
+      IA_QUOTA_CONCURRENT_JOBS: ${IA_QUOTA_CONCURRENT_JOBS:-2}
+      IA_ITEM_VISIBILITY: ${IA_ITEM_VISIBILITY:-}
+      # What the archive counts and offers (see .env.prod.example). Empty = off.
+      IA_STATS_VIEWS: ${IA_STATS_VIEWS:-}
+      IA_STATS_FAVORITES: ${IA_STATS_FAVORITES:-}
+      IA_STATS_DOWNLOADS: ${IA_STATS_DOWNLOADS:-}
+      IA_ENABLE_ZIP_DOWNLOAD: ${IA_ENABLE_ZIP_DOWNLOAD:-}
+      IA_ITEM_XML: ${IA_ITEM_XML:-}
+      IA_IMPORT_COLLECTIONS: ${IA_IMPORT_COLLECTIONS:-}
+    volumes:
+      - blobs:/data/blobs
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate-items: { condition: service_completed_successfully }
+    networks: [backend]
+
+  # --------------------------------------------------------------------------
+  # DERIVE worker (CONTRACT §8, D24). Reuses the SAME api image (no separate
+  # Dockerfile) but runs `node dist/worker.js`: a BullMQ consumer of the "derive"
+  # queue that generates thumbnails / full text and commits them as derivative
+  # FileRevisions. It shares the api's DATABASE_URL + REDIS_URL + S3/BLOB env and
+  # the SAME blobs volume, so derivatives land in the content-addressed store the
+  # download/replay origins serve. Gated on the same migrate-items one-shot as api.
+  # --------------------------------------------------------------------------
+  worker:
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+      target: runtime
+    image: ia-foss/api:${IA_IMAGE_TAG:-latest}
+    command: ["node", "dist/worker.js"]
+    restart: unless-stopped
+    environment:
+      <<: *items-db-url
+      REDIS_URL: redis://redis:6379
+      IA_MODE: ${IA_MODE:-public}
+      IA_ORIGIN_ISOLATION: ${IA_ORIGIN_ISOLATION:-site}
+      IA_BASE_URL: ${IA_BASE_URL:?set IA_BASE_URL}
+      IA_REPLAY_BASE_URL: ${IA_REPLAY_BASE_URL:?set IA_REPLAY_BASE_URL}
+      IA_DOWNLOAD_BASE_URL: ${IA_DOWNLOAD_BASE_URL:?set IA_DOWNLOAD_BASE_URL}
+      IA_AUTH_SECRET: ${IA_AUTH_SECRET:?set IA_AUTH_SECRET}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://garage:3900}
+      S3_REGION: ${S3_REGION:-garage}
+      S3_BUCKET: ${S3_BUCKET:-ia-foss}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      # Where ITEMS payloads live: `local` = the `blobs` volume below (default); `s3` = the bucket
+      # above (IA_BLOB_DIR is then only the staging area for in-flight uploads).
+      IA_BLOB_BACKEND: ${IA_BLOB_BACKEND:-local}
+      IA_BLOB_DIR: /data/blobs
+      IA_DERIVE_ENABLED: "1"
+      IA_DERIVE_CONCURRENCY: ${IA_DERIVE_CONCURRENCY:-2}
+      # Disk the working copies of sound files may take together while their waveform
+      # pictures are drawn (megabytes; also the largest file a waveform is made for).
+      IA_WAVEFORM_TEMP_MB: ${IA_WAVEFORM_TEMP_MB:-2048}
+      IA_QUOTA_STORAGE_BYTES: ${IA_QUOTA_STORAGE_BYTES:-0}
+      IA_QUOTA_UPLOAD_BYTES: ${IA_QUOTA_UPLOAD_BYTES:-10737418240}
+      IA_QUOTA_CRAWL_PAGES: ${IA_QUOTA_CRAWL_PAGES:-5000}
+      IA_QUOTA_CONCURRENT_JOBS: ${IA_QUOTA_CONCURRENT_JOBS:-2}
+      IA_ITEM_VISIBILITY: ${IA_ITEM_VISIBILITY:-}
+      # What the archive counts and offers (see .env.prod.example). Empty = off.
+      IA_STATS_VIEWS: ${IA_STATS_VIEWS:-}
+      IA_STATS_FAVORITES: ${IA_STATS_FAVORITES:-}
+      IA_STATS_DOWNLOADS: ${IA_STATS_DOWNLOADS:-}
+      IA_ENABLE_ZIP_DOWNLOAD: ${IA_ENABLE_ZIP_DOWNLOAD:-}
+    volumes:
+      - blobs:/data/blobs
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate-items: { condition: service_completed_successfully }
+    networks: [backend]
+
+  # --------------------------------------------------------------------------
+  # WEB engine (Python / FastAPI) — CDX index / control API. Internal only
+  # (apps/web calls it server-side via IA_WEB_BASE_URL). Honors IA_MODE: in
+  # public mode it enforces the three-distinct-origin rule at boot (real PSL)
+  # and fails closed on a bad origin config — same contract as the ITEMS API and
+  # the Caddy edge. Framed-replay public routing (pywb + id_ on the download
+  # origin) lands with the replay build; see README "Public mode & the WEB engine".
+  # --------------------------------------------------------------------------
+  web-engine:
+    # A stop (deploy, restart) lets a running import put itself back in the queue.
+    stop_grace_period: 30s
+    build:
+      context: ../../services/web
+      dockerfile: Dockerfile
+      target: runtime
+    image: ia-foss/web-engine:${IA_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      IA_FOSS_WEB_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ia}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ia}
+      IA_FOSS_WEB_PORT: "8081"
+      # Shared with api: only a caller that knows it may send WARC files or change what is shown.
+      IA_FOSS_INTERNAL_TOKEN: ${IA_FOSS_INTERNAL_TOKEN:-}
+      IA_FOSS_WEB_WARC_STORE_DIR: /data/warc
+      # Where finished WARC files are kept: `local` = the `warc` volume above; `s3` = the bucket
+      # below under `warc/` (the volume is then only where a capture is written before upload).
+      IA_WARC_BACKEND: ${IA_WARC_BACKEND:-local}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://garage:3900}
+      S3_REGION: ${S3_REGION:-garage}
+      S3_BUCKET: ${S3_BUCKET:-ia-foss}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      # Limits on ONE import from web.archive.org (/import, admin-only): captures, bytes, and the
+      # free disk that must remain.
+      IA_FOSS_WEB_BACKFILL_MAX_CAPTURES: ${IA_BACKFILL_MAX_CAPTURES:-50000}
+      IA_FOSS_WEB_BACKFILL_MAX_BYTES: ${IA_BACKFILL_MAX_BYTES:-5368709120}
+      IA_FOSS_WEB_BACKFILL_MIN_FREE_BYTES: ${IA_BACKFILL_MIN_FREE_BYTES:-2147483648}
+      # Save Page Now, "Save outlinks": how many linked pages one save may add (0 = the option is
+      # not offered) and how long one such save may keep going, in seconds.
+      IA_FOSS_WEB_SAVE_OUTLINKS_MAX: ${IA_SAVE_OUTLINKS_MAX:-100}
+      IA_FOSS_WEB_SAVE_OUTLINKS_SECONDS: ${IA_SAVE_OUTLINKS_SECONDS:-1800}
+      # Seconds between two linked pages of the same site.
+      IA_FOSS_WEB_SAVE_OUTLINKS_DELAY: ${IA_SAVE_OUTLINKS_DELAY:-2}
+      # The WACZ file of a save: the largest that is built (bytes), and for how many days after
+      # the save it can be downloaded.
+      IA_FOSS_WEB_SAVE_WACZ_MAX_BYTES: ${IA_SAVE_WACZ_MAX_BYTES:-1073741824}
+      IA_FOSS_WEB_SAVE_WACZ_DAYS: ${IA_SAVE_WACZ_DAYS:-7}
+      # Screenshots (optional, profile "screenshots" below). Without IA_SHOT_TOKEN the engine never
+      # calls the gate and the option is not shown. The engine answers nothing that comes from the
+      # gate's network: it calls the gate, never the other way round.
+      IA_SHOT_URL: http://${IA_SHOT_GATE_ADDRESS:-172.30.251.2}:9224
+      IA_SHOT_TOKEN: ${IA_SHOT_TOKEN:-}
+      IA_FOSS_WEB_DENY_CLIENTS: ${IA_SHOT_CONTROL_SUBNET:-172.30.251.0/28}
+      # Origin enforcement (public mode): three DISTINCT registrable domains, https.
+      IA_MODE: ${IA_MODE:-self-host}
+      # Visitors may download a capture as the original file (on | off).
+      IA_CAPTURE_EXPORT: ${IA_CAPTURE_EXPORT:-on}
+      IA_ORIGIN_ISOLATION: ${IA_ORIGIN_ISOLATION:-site}
+      IA_BASE_URL: ${IA_BASE_URL:-}
+      IA_REPLAY_BASE_URL: ${IA_REPLAY_BASE_URL:-}
+      IA_DOWNLOAD_BASE_URL: ${IA_DOWNLOAD_BASE_URL:-}
+    volumes:
+      - warc:/data/warc
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate-web: { condition: service_completed_successfully }
+    networks: [backend, shotctl]
+
+  # --------------------------------------------------------------------------
+  # OPTIONAL: screenshots for Save Page Now ("Save screenshot"). Off unless you
+  # start the profile AND set IA_SHOT_TOKEN in .env:
+  #   COMPOSE_PROFILES=screenshots   (or: docker compose --profile screenshots ...)
+  # Without it nothing below runs and the option is not shown to anyone.
+  #
+  # Two containers, because a browser that opens pages chosen by strangers must
+  # be treated as if a page could take it over:
+  #
+  #   shot       the browser (a pinned headless Chromium). Its ONLY network is
+  #              `shotnet`, which is internal: no route to the internet, to the
+  #              database, to the API, to the engine or to this machine's LAN.
+  #              Not root, no capabilities, read-only filesystem, a new empty
+  #              browser profile for every picture, memory/CPU/process limits.
+  #   shot-gate  the only thing the browser can reach. An HTTP proxy that puts
+  #              every connection through the same public-address check as the
+  #              page saver (http/https, ports 80/443, public addresses only, the
+  #              gate resolves the name and connects to the checked address
+  #              itself) and refuses this archive's own addresses. It runs from
+  #              the web-engine image, holds no database or storage credentials,
+  #              and is NOT on `backend`. The engine reaches its control port
+  #              over `shotctl` with IA_SHOT_TOKEN; that port does not listen on
+  #              the browser's network, and the engine refuses anything that
+  #              comes from `shotctl`.
+  # --------------------------------------------------------------------------
+  shot-gate:
+    profiles: ["screenshots"]
+    image: ia-foss/web-engine:${IA_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    command: ["python", "-m", "ia_foss_web.shotgate"]
+    environment:
+      IA_SHOT_TOKEN: ${IA_SHOT_TOKEN:-}
+      SHOT_WORKER_URL: http://shot:9223
+      SHOT_PROXY_ADDR: http://shot-gate:9225
+      # The control port listens on the engine's side only.
+      SHOT_CONTROL_BIND: ${IA_SHOT_GATE_ADDRESS:-172.30.251.2}
+      # The browser is never let through to this archive's own addresses.
+      SHOT_DENY_HOSTS: ${IA_BASE_URL:-},${IA_REPLAY_BASE_URL:-},${IA_DOWNLOAD_BASE_URL:-}
+      # One picture: bytes the browser may move, connections it may open (in all, and to any
+      # one site), seconds it may take.
+      SHOT_MAX_BYTES: ${IA_SHOT_MAX_BYTES:-62914560}
+      SHOT_MAX_CONNECTIONS: ${IA_SHOT_MAX_CONNECTIONS:-300}
+      SHOT_MAX_PER_HOST: ${IA_SHOT_MAX_PER_HOST:-120}
+      SHOT_SECONDS: ${IA_SHOT_SECONDS:-35}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 9225), 3).close()"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 512m
+    networks:
+      shotctl:
+        ipv4_address: ${IA_SHOT_GATE_ADDRESS:-172.30.251.2}
+      shotnet: {}
+      shotout: {}
+
+  shot:
+    profiles: ["screenshots"]
+    build:
+      context: ../../services/shot
+      dockerfile: Dockerfile
+    image: ia-foss/shot:${IA_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    init: true
+    environment:
+      # Chromium's own sandbox. Leave it on. "off" is only for a host where it cannot start
+      # (the container's logs say so); the network isolation above still holds then.
+      SHOT_CHROMIUM_SANDBOX: ${IA_SHOT_CHROMIUM_SANDBOX:-on}
+    read_only: true
+    tmpfs:
+      - /tmp:size=768m,mode=1777
+      - /home/pwuser:size=64m,mode=0700,uid=1000,gid=1000
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+      # Docker's default profile plus what Chromium's sandbox needs to make its own namespaces.
+      - "seccomp=./chromium-seccomp.json"
+    pids_limit: 512
+    mem_limit: ${IA_SHOT_MEMORY:-1536m}
+    cpus: ${IA_SHOT_CPUS:-1.5}
+    depends_on:
+      - shot-gate
+    networks: [shotnet]
+
+  # --------------------------------------------------------------------------
+  # APP origin — Next.js UI. Server-renders; calls the engines over the backend
+  # network; emits browser-facing links at the DOWNLOAD / API public origins.
+  # --------------------------------------------------------------------------
+  web:
+    build:
+      context: ../..
+      dockerfile: apps/web/Dockerfile
+    image: ia-foss/web:${IA_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      # Mode + the auth/app/replay vars the Next app hard-requires (Better-Auth
+      # session secret + ias3-keypair KEK, the CSRF/same-origin allowlist, and the
+      # browser-facing replay origin). Omitting these silently breaks login, the
+      # /account keypair, cross-engine download tokens, same-origin writes and the
+      # replay iframe — so they are required here, mirroring the api/caddy services.
+      IA_MODE: ${IA_MODE:-public}
+      IA_ORIGIN_ISOLATION: ${IA_ORIGIN_ISOLATION:-site}
+      IA_AUTH_SECRET: ${IA_AUTH_SECRET:?set IA_AUTH_SECRET}
+      IA_BASE_URL: ${IA_BASE_URL:?set IA_BASE_URL}
+      IA_REPLAY_BASE_URL: ${IA_REPLAY_BASE_URL:?set IA_REPLAY_BASE_URL}
+      # Accounts, sessions, favourites and lists live in Postgres and the web app reads them
+      # itself — without this every sign-in fails.
+      <<: *items-db-url
+      # Outgoing mail (verification and password-reset links). Unset SMTP_HOST = no mail is sent.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      # Server-side engine URLs (never seen by the browser).
+      IA_API_BASE_URL: http://api:8080
+      IA_WEB_BASE_URL: http://web-engine:8081
+      # Browser-facing origins (embedded in HTML). Downloads + thumbnails are both
+      # served by apps/api on the isolated DOWNLOAD origin (img only 302-redirects).
+      IA_DOWNLOAD_PUBLIC_URL: ${IA_DOWNLOAD_BASE_URL:?set IA_DOWNLOAD_BASE_URL}
+      IA_API_PUBLIC_URL: ${IA_API_PUBLIC_URL:-${IA_DOWNLOAD_BASE_URL}}
+      # Pages one ordinary member may save per 24 h (empty: 200 in public mode, else no limit).
+      IA_SAVE_DAILY_LIMIT: ${IA_SAVE_DAILY_LIMIT:-}
+      IA_SAVE_DAILY_LIMIT_GUEST: ${IA_SAVE_DAILY_LIMIT_GUEST:-}
+      # "Email me a WACZ file": the largest email that is sent, attachment included (MB). A
+      # larger file is not attached; the email carries a download link instead.
+      IA_SAVE_WACZ_MAIL_MAX_MB: ${IA_SAVE_WACZ_MAIL_MAX_MB:-20}
+      IA_CAPTURE_EXPORT: ${IA_CAPTURE_EXPORT:-on}
+      # Who may save web pages: anyone (default) | members | staff.
+      IA_SAVE_ACCESS: ${IA_SAVE_ACCESS:-}
+      IA_REMOVAL_REQUESTS: ${IA_REMOVAL_REQUESTS:-}
+      # Import page files (.wacz/.warc): straight into the Wayback (wayback, default) or into an item.
+      IA_WEB_FILE_IMPORT: ${IA_WEB_FILE_IMPORT:-}
+      # Sent to the web archive with files added on the import page (the same secret as api's).
+      IA_FOSS_INTERNAL_TOKEN: ${IA_FOSS_INTERNAL_TOKEN:-}
+      IA_SETUP_CODE: ${IA_SETUP_CODE:-}
+      IA_ARCHIVE_ORG_SEND: ${IA_ARCHIVE_ORG_SEND:-}
+      IA_ITEM_VISIBILITY: ${IA_ITEM_VISIBILITY:-}
+      # What the archive counts and offers (see .env.prod.example). Empty = off.
+      IA_STATS_VIEWS: ${IA_STATS_VIEWS:-}
+      IA_STATS_FAVORITES: ${IA_STATS_FAVORITES:-}
+      IA_STATS_DOWNLOADS: ${IA_STATS_DOWNLOADS:-}
+      IA_ENABLE_ZIP_DOWNLOAD: ${IA_ENABLE_ZIP_DOWNLOAD:-}
+      IA_ENABLE_REVIEWS: ${IA_ENABLE_REVIEWS:-}
+      # Lists are on unless this is "false".
+      IA_ENABLE_LISTS: ${IA_ENABLE_LISTS:-}
+      # Which copy the audio player plays: smaller (default) | original.
+      IA_AUDIO_PLAY: ${IA_AUDIO_PLAY:-}
+      IA_AUDIO_TRACK_NAMES: ${IA_AUDIO_TRACK_NAMES:-}
+      # Optional white-label branding (safe to omit).
+      IA_SITE_NAME: ${IA_SITE_NAME:-IA FOSS}
+      IA_SITE_TAGLINE: ${IA_SITE_TAGLINE:-}
+      IA_FOOTER_NOTE: ${IA_FOOTER_NOTE:-}
+      IA_SITE_LOGO_URL: ${IA_SITE_LOGO_URL:-}
+      IA_DONATE_LINKS: ${IA_DONATE_LINKS:-}
+      IA_DONATE_INTRO: ${IA_DONATE_INTRO:-}
+    depends_on:
+      - api
+      - web-engine
+    networks: [backend]
+
+  # --------------------------------------------------------------------------
+  # 3-origin ingress. Terminates TLS for the app/replay/download hostnames and
+  # routes each to the right upstream with the CONTRACT §5 edge hardening.
+  # --------------------------------------------------------------------------
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      IA_BASE_URL: ${IA_BASE_URL:?set IA_BASE_URL}
+      IA_REPLAY_BASE_URL: ${IA_REPLAY_BASE_URL:?set IA_REPLAY_BASE_URL}
+      IA_DOWNLOAD_BASE_URL: ${IA_DOWNLOAD_BASE_URL:?set IA_DOWNLOAD_BASE_URL}
+      CADDY_ACME_EMAIL: ${CADDY_ACME_EMAIL:-}
+      # Selects the replay hardening snippet in the Caddyfile (same switch the apps validate).
+      IA_ORIGIN_ISOLATION: ${IA_ORIGIN_ISOLATION:-site}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - web
+      - api
+      - pywb
+    networks: [backend]
+
+networks:
+  backend:
+    driver: bridge
+    # A fixed range, so the API can tell "one of our own services" (this range) from anyone else:
+    # it believes the visitor address the edge proxy passes along only from here. Change
+    # IA_BACKEND_SUBNET if the range is already used on this machine.
+    ipam:
+      config:
+        - subnet: ${IA_BACKEND_SUBNET:-172.30.250.0/24}
+  # Screenshots (profile "screenshots"); empty and unused otherwise.
+  # The browser's only network: internal, so nothing on it has a route anywhere else.
+  shotnet:
+    driver: bridge
+    internal: true
+  # Engine -> gate, nothing else. A fixed range, so the engine can refuse what comes from it and
+  # the gate's control port can listen on this side only. Change both IA_SHOT_CONTROL_SUBNET and
+  # IA_SHOT_GATE_ADDRESS if the range is already used on this machine.
+  shotctl:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${IA_SHOT_CONTROL_SUBNET:-172.30.251.0/28}
+  # The gate's way out to the internet. Nothing else is on it.
+  shotout:
+    driver: bridge
+
+volumes:
+  pgdata:
+  redisdata:
+  garage-meta:
+  garage-data:
+  pywb-collections:
+  blobs:
+  warc:
+  caddy-data:
+  caddy-config:

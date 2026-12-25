@@ -1,0 +1,16 @@
+{
+  "name": "ia-foss-shot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "IA-FOSS screenshot worker: one headless Chromium, one picture at a time, no network of its own.",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "playwright-core": "1.64.1"
+  }
+}

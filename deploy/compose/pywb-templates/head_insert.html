@@ -1,0 +1,146 @@
+<!-- WB Insert -->
+<script>
+{% set urlsplit = cdx.url | urlsplit %}
+  wbinfo = {};
+  wbinfo.top_url = {{ top_url | tojson }};
+{% if is_framed %}
+  // Fast Top-Frame Redirect
+  if (window == window.top && wbinfo.top_url) {
+    var loc = window.location.href.replace(window.location.hash, "");
+    loc = decodeURI(loc);
+ 
+    if (loc != decodeURI(wbinfo.top_url)) {
+        window.location.href = wbinfo.top_url + window.location.hash;
+    }
+  }
+{% endif %}
+  wbinfo.url = {{ cdx.url | tojson }};
+  wbinfo.timestamp = {{ cdx.timestamp | tojson }};
+  wbinfo.request_ts = {{ wb_url.timestamp | tojson }};
+  wbinfo.prefix = decodeURI({{ wb_prefix | tojson }});
+  wbinfo.mod = {{ replay_mod | tojson }};
+  wbinfo.is_framed = {{ is_framed | tobool }};
+  wbinfo.is_live = {{ is_live | tobool }};
+  wbinfo.coll = {{ coll | tojson }};
+  wbinfo.proxy_magic = {{ env.pywb_proxy_magic | default('') | tojson }};
+  wbinfo.static_prefix = {{ (static_prefix + "/") | tojson }};
+  wbinfo.enable_auto_fetch = {{ config.enable_auto_fetch | tobool }};
+  wbinfo.target_frame = "___wb_replay_top_frame";
+</script>
+{% if env.pywb_proxy_magic %}
+{% set whichWombat = 'wombatProxyMode.js' %}
+{% else %}
+{% set whichWombat = 'wombat.js' %}
+{% endif %}
+{% if not wb_url.is_banner_only or (env.pywb_proxy_magic and (config.enable_auto_fetch or config.proxy.enable_wombat)) %}
+{# IA-FOSS: this file is pywb 2.11's own head_insert.html plus the block below. Keep it in step
+   with pywb when upgrading (diff against pywb/templates/head_insert.html).
+
+   An archived page is shown in a sandboxed frame without allow-same-origin, so its origin is
+   opaque. In such a page merely READING navigator.serviceWorker, localStorage, sessionStorage or
+   document.cookie throws. pywb's client script (wombat.js) reads them while starting and died
+   there, taking every script-driven part of a page with it (menus, links built by scripts); old
+   pages' own scripts die the same way. The block gives each of them a harmless stand-in that
+   lives in memory for as long as the page is open. Nothing is weakened: the sandbox still keeps
+   the page away from real cookies and storage. #}
+<script>
+(function () {
+  function throws(read) { try { read(); return false; } catch (e) { return true; } }
+  // Behaves like the real thing for old scripts: storage.name, storage['name'], `in`, a loop
+  // over the names and JSON all see the stored entries (and only those).
+  function memoryStorage() {
+    var data = Object.create(null);
+    var api = {
+      getItem: function (k) { k = String(k); return k in data ? data[k] : null; },
+      setItem: function (k, v) { data[String(k)] = String(v); },
+      removeItem: function (k) { delete data[String(k)]; },
+      clear: function () { data = Object.create(null); },
+      key: function (i) { var keys = Object.keys(data); return i < keys.length ? keys[i] : null; }
+    };
+    if (typeof Proxy !== 'function') return api;
+    return new Proxy({}, {
+      get: function (t, k) {
+        if (k === 'length') return Object.keys(data).length;
+        if (typeof k === 'string' && k in api) return api[k];
+        return typeof k === 'string' && k in data ? data[k] : undefined;
+      },
+      set: function (t, k, v) { if (typeof k === 'string' && !(k in api)) data[k] = String(v); return true; },
+      has: function (t, k) { return typeof k === 'string' && (k in data || k in api || k === 'length'); },
+      deleteProperty: function (t, k) { if (typeof k === 'string') delete data[k]; return true; },
+      ownKeys: function () { return Object.keys(data); },
+      getOwnPropertyDescriptor: function (t, k) {
+        return typeof k === 'string' && k in data
+          ? { value: data[k], writable: true, enumerable: true, configurable: true }
+          : undefined;
+      }
+    });
+  }
+  function standIn(owner, name, value) {
+    try { Object.defineProperty(owner, name, { configurable: true, get: function () { return value; } }); } catch (e) {}
+  }
+  if (throws(function () { return navigator.serviceWorker; })) standIn(Navigator.prototype, 'serviceWorker', undefined);
+  if (throws(function () { return window.localStorage; })) standIn(window, 'localStorage', memoryStorage());
+  if (throws(function () { return window.sessionStorage; })) standIn(window, 'sessionStorage', memoryStorage());
+  if (throws(function () { return document.cookie; })) {
+    var jar = Object.create(null);
+    try {
+      Object.defineProperty(Document.prototype, 'cookie', {
+        configurable: true,
+        get: function () { return Object.keys(jar).map(function (k) { return k + '=' + jar[k]; }).join('; '); },
+        set: function (text) {
+          var parts = String(text).split(';'), pair = parts[0], at = pair.indexOf('=');
+          if (at <= 0) return;
+          var name = pair.slice(0, at).trim(), gone = false;
+          // "name=; Max-Age=0" or an Expires in the past is how a page deletes a cookie.
+          for (var n = 1; n < parts.length; n++) {
+            var attr = parts[n].split('='), key = attr[0].trim().toLowerCase(), val = (attr[1] || '').trim();
+            if (key === 'max-age' && Number(val) <= 0) gone = true;
+            if (key === 'expires' && Date.parse(val) <= Date.now()) gone = true;
+          }
+          if (gone) delete jar[name];
+          else jar[name] = pair.slice(at + 1).trim();
+        }
+      });
+    } catch (e) {}
+  }
+})();
+</script>
+<script src='{{ static_prefix }}/{{ whichWombat }}'> </script>
+<script>
+  wbinfo.wombat_ts = {{ wombat_ts | tojson }};
+  wbinfo.wombat_sec = {{ wombat_sec | string | tojson }};
+  wbinfo.wombat_scheme = {{ urlsplit.scheme | tojson }};
+  wbinfo.wombat_host = {{ urlsplit.netloc | tojson }};
+
+  wbinfo.wombat_opts = {};
+
+  if (window && window._WBWombatInit) {
+    window._WBWombatInit(wbinfo);
+  }
+</script>
+{% else %}
+<script>
+  window.devicePixelRatio = 1;
+</script>
+{% endif %}
+
+{% for script in inject_scripts %}
+<script src='{{ static_prefix }}/{{ script }}'></script>
+{% endfor %}
+
+{% if config.enable_flash_video_rewrite or config.transclusions_version == 1 %}
+<script src='{{ static_prefix }}/vidrw.js'> </script>
+
+{% elif config.transclusions_version == 2 %}
+<script src="{{ static_prefix }}/transclusions.js"> </script>
+
+{% endif %}
+
+{% if not is_framed %}
+
+{{ custom_banner_html | safe }}
+
+{% endif %}
+
+<!-- End WB Insert -->
+

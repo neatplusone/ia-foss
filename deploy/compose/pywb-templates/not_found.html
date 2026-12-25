@@ -1,0 +1,58 @@
+<!doctype html>
+{#- Shown by pywb inside the replay frame when a page links to an address this archive does not
+    hold. Self-contained on purpose: no outside assets on the replay origin. Its one script tells
+    the bar above the frame which address was asked for (the same "load" note pywb's own script
+    sends from an archived page), so the address shown there is the one that is missing. -#}
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Not in this archive</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    background: #f4f4f2; color: #222;
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  main {
+    max-width: 560px; margin: 24px; padding: 28px 32px;
+    background: #fff; border: 1px solid #d9d9d6; border-radius: 8px;
+  }
+  h1 { margin: 0 0 10px; font-size: 20px; }
+  p { margin: 0 0 10px; }
+  .url {
+    display: block; margin: 0 0 14px; padding: 8px 10px;
+    background: #f4f4f2; border-radius: 4px;
+    font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; word-break: break-all;
+  }
+  .muted { color: #666; font-size: 13px; margin: 0; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #1b1b1b; color: #e8e8e8; }
+    main { background: #262626; border-color: #3a3a3a; }
+    .url { background: #1b1b1b; }
+    .muted { color: #a0a0a0; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>This address is not in the archive</h1>
+  <p>No capture has been saved here of:</p>
+  <span class="url">{{ url | e }}</span>
+  <p class="muted">The page you came from linked or redirected to it, but it was never saved to
+  this archive. You can save it now with the button above this page, or use your browser's Back
+  button to return.</p>
+</main>
+<script>
+(function () {
+  try {
+    var when = /\/(\d{14})[a-z]{0,3}_?\//.exec(location.pathname);
+    if (when && window.parent !== window) {
+      window.parent.postMessage({ wb_type: 'load', ts: when[1], url: {{ url | tojson }} }, '*');
+    }
+  } catch (e) {}
+})();
+</script>
+</body>
+</html>

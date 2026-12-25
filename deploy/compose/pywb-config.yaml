@@ -1,0 +1,41 @@
+# pywb replay configuration (REPLAY origin — isolated rewritten content).
+#
+# The live `web` collection is NOT a pywb-native (autoindexed) collection: its index is the WEB
+# engine's internal CDX feed over Postgres `web.capture` (D16′ — Postgres is the single live index,
+# no second CDXJ), and its bytes are range-read straight from the shared WARC store. See
+# services/web/replay-pywb/README.md for the full wiring.
+
+collections_root: collections
+
+# Framed replay isolates archived content in an iframe (the trusted banner/shell lives outside it).
+framed_replay: true
+
+# D16′: Postgres `web.capture` is the ONLY live index. Do NOT let pywb derive a second index by
+# auto-indexing WARCs dropped into a collection dir — that would duplicate Postgres and bypass our
+# authz/exclusion pipeline. (A throwaway dev smoke can re-enable this in its own config; the
+# committed production config keeps it OFF.)
+autoindex: false
+
+# Security: never proxy the live web (no accidental live-leak on a never-captured URL — the byte
+# resolver only ever reaches OUR storage; a miss is an in-archive 404, not a live fetch).
+enable_http_proxy: false
+
+collections:
+  # The one public replay collection. Index = the WEB engine's internal, backend-only CDX feed
+  # (RemoteIndexSource); it returns ONLY published + public + published-storage rows (binding R1),
+  # so pywb — anonymous public ingress — never sees a private/unlisted/unpublished capture.
+  web:
+    index: cdxj+http://web-engine:8081/internal/cdx
+    # Byte resolver: the WEB engine's internal, backend-only byte feed. pywb concatenates
+    # <prefix> + <filename-from-CDX> and asks for the record's byte range; the engine reads it from
+    # wherever the WARC files live (the `warc` volume, or the S3 bucket when IA_WARC_BACKEND=s3), so
+    # pywb holds no storage credentials. The engine serves only PUBLISHED files by plain name, so
+    # this can never walk out of the WARC store (binding R1; warcstore.py's key guard).
+    archive_paths: http://web-engine:8081/internal/warc/
+
+  # The same captures with each redirect that also sent a page of its own listed as that page
+  # (sent_page.py): /sent/<when>mp_/<address>, opened from the "show the page it sent" notice.
+  # Same rules for who may see what; only those records differ, and only in status and Location.
+  sent:
+    index: cdxj+http://web-engine:8081/internal/cdx-as-sent
+    archive_paths: http://web-engine:8081/internal/warc/

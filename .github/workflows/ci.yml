@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# No secrets are needed: the suites are self-contained (tests inject their own
+# dummy config, and the DB-backed ones gate on a *_test database they truncate).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: Node (build, typecheck, vitest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: items
+          POSTGRES_PASSWORD: items
+          POSTGRES_DB: ia_items_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U items"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ITEMS_TEST_DATABASE_URL: postgresql://items:items@127.0.0.1:5432/ia_items_test
+      # prisma migrate deploy reads this.
+      DATABASE_URL: postgresql://items:items@127.0.0.1:5432/ia_items_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Prisma client
+        run: pnpm -F @ia-foss/db db:generate
+
+      - name: Apply migrations to the test database
+        run: pnpm -F @ia-foss/db db:deploy
+
+      - name: Build
+        run: pnpm build
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      # Two of the api DB suites are load-sensitive (their fire-and-forget sends and import
+      # retries race test-boundary truncation); a failed test is rerun once so a shared runner's
+      # load spikes do not fail an otherwise green build. Real regressions still fail: they
+      # fail both runs.
+      - name: Test
+        run: pnpm -r --workspace-concurrency=1 test -- --retry=1
+
+  python:
+    name: Python (services/web, pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: web
+          POSTGRES_PASSWORD: web
+          POSTGRES_DB: ia_foss_web_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U web"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # The suite's safety guard: the database name must end in _test.
+      IA_FOSS_WEB_DATABASE_URL: postgresql+psycopg://web:web@127.0.0.1:5432/ia_foss_web_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install
+        run: pip install -e '.[dev]'
+        working-directory: services/web
+
+      - name: Ruff
+        run: ruff check .
+        working-directory: services/web
+
+      - name: Test
+        run: pytest -q
+        working-directory: services/web

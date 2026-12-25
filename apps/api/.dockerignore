@@ -1,0 +1,20 @@
+# BuildKit per-Dockerfile ignore (context = repo root). Keeps the build context
+# small and avoids the root-owned deploy/compose/data volumes.
+**/node_modules
+**/dist
+**/.next
+**/.turbo
+**/coverage
+**/*.tsbuildinfo
+**/__pycache__
+**/*.egg-info
+**/.pytest_cache
+**/.ruff_cache
+**/.venv
+deploy/compose/data
+.git
+**/.env
+**/.env.*
+!**/.env.example
+**/*.log
+.DS_Store

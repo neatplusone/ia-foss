@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ia-foss-web"
+version = "0.1.0"
+description = "IA-FOSS WEB engine — Wayback clone control/index API (owns the Postgres `web` schema)."
+readme = "README.md"
+requires-python = ">=3.13"
+license = { text = "AGPL-3.0-or-later" }
+authors = [{ name = "IA-FOSS" }]
+
+# Runtime deps. pywb is intentionally NOT listed: it runs as a SEPARATE WSGI
+# process (D15 / CONTRACT §5) and must not be imported into this ASGI app.
+dependencies = [
+  "fastapi>=0.115",
+  # Not used by this service: recent FastAPI requires it and calls it on every request.
+  # opentelemetry-api 1.46.0 (2026-12-04) made get_logger's arguments keyword-only while FastAPI
+  # (<=0.165.1) still passes them positionally, so every request answered 500. Lift once FastAPI
+  # has caught up.
+  "opentelemetry-api<1.46",
+  "uvicorn[standard]>=0.30",
+  "sqlalchemy>=2.0",
+  "alembic>=1.13",
+  "psycopg[binary]>=3.2",
+  "warcio>=1.7",
+  "surt>=0.3.1",
+  "cdxj-indexer>=1.4",
+  "pydantic-settings>=2.4",
+  # Offline Public Suffix List (bundled snapshot, no network at boot) used by
+  # config.validate_public_origins() to compute each origin's registrable domain
+  # (eTLD+1) for the public-mode three-distinct-origins check (CONTRACT §5).
+  "publicsuffix2>=2.2019",
+  # Imports from web.archive.org (backfill.py) — a RUNTIME import of the app, not only a test tool.
+  "httpx>=0.27",
+  # WARC files in an S3-compatible bucket (warcstore.S3WarcStore, IA_WARC_BACKEND=s3).
+  "boto3>=1.35",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.6",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ia_foss_web*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

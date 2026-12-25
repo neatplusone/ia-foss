@@ -1,0 +1,36 @@
+{
+  "name": "@ia-foss/api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3",
+    "@aws-sdk/lib-storage": "^3",
+    "@fastify/rate-limit": "^11.2.2",
+    "@ia-foss/core": "workspace:*",
+    "@ia-foss/db": "workspace:*",
+    "@node-rs/argon2": "^2.0.2",
+    "archiver": "^8.0.0",
+    "bullmq": "^5.34.0",
+    "fastify": "^5.1.0",
+    "ioredis": "^5.4.2",
+    "sharp": "^0.33.5",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/archiver": "^8.0.0",
+    "@types/node": "^22.7.5",
+    "tsx": "^4.19.1",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.3"
+  }
+}

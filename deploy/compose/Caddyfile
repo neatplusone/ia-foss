@@ -1,0 +1,230 @@
+# =============================================================================
+# IA-FOSS 3-origin ingress (CONTRACT §5 / D15' / D29).
+#
+# THREE DISTINCT registrable domains (eTLD+1), terminated here over HTTPS:
+#   {$IA_BASE_URL}          APP      → web:3000      (trusted UI)
+#   {$IA_REPLAY_BASE_URL}   REPLAY   → pywb:8080     (isolated rewritten content)
+#   {$IA_DOWNLOAD_BASE_URL} DOWNLOAD → api:8080      (untrusted raw bytes + thumbnails)
+#
+# The site addresses are taken verbatim from the IA_*_BASE_URL env (same values the
+# app uses to build links and to run the public-mode distinct-site check in
+# @ia-foss/core). They MUST be full URLs, e.g. https://archive.example.org. Caddy
+# provisions Let's Encrypt certs automatically for https:// hostnames; for a local
+# http://host:port address it serves plaintext on that port (used by the smoke test).
+#
+# A frame is NOT isolation — these must be three different sites, not three ports of
+# one host, in any real/public deployment.
+# =============================================================================
+
+# ACME: auto-HTTPS works without an email. For Let's Encrypt expiry notices, set
+# CADDY_ACME_EMAIL in .env and uncomment the global block below (an empty `email`
+# directive is a Caddyfile parse error, so it is NOT wired unconditionally):
+#   {
+#       email {$CADDY_ACME_EMAIL}
+#   }
+
+# ---- Replay hardening per origin layout (IA_ORIGIN_ISOLATION) -----------------
+# `site` (default): replay is on its own registrable domain; nothing extra needed.
+(replay_isolation_site) {
+	header -X-Ia-Unused
+}
+# `subdomain` (archive.org layout: replay on web.<app domain>): archived pages share a SITE with
+# the app, so two things the cross-site boundary used to give must be enforced here:
+#  - a second CSP carrying `sandbox` (browsers enforce every CSP header): the page gets an opaque
+#    origin even when opened directly, not only inside the app's sandboxed frame — archived JS can
+#    neither read nor set cookies/storage, nor register a service worker. Same tokens as the frame
+#    (apps/web ReplaySandboxFrame.tsx); never `allow-same-origin`.
+#  - no response from here may set a cookie (it could carry Domain=<parent domain>).
+(replay_isolation_subdomain) {
+	header {
+		+Content-Security-Policy "sandbox allow-scripts allow-forms allow-popups allow-pointer-lock allow-presentation allow-downloads"
+		-Set-Cookie
+	}
+}
+
+# ---- APP origin -------------------------------------------------------------
+# Trusted first-party UI (replay-security §4a). App-level session cookies are host-only
+# and never sent to the replay/download origins (different sites). The edge enforces the
+# app CSP so the policy holds even if the app process is ever misconfigured.
+{$IA_BASE_URL} {
+	encode zstd gzip
+
+	header {
+		# App CSP (replay-security §4a). The security-critical parts are pinned:
+		#  - frame-src = ONLY the replay origin may be embedded (our replay shell's iframe);
+		#  - frame-ancestors 'self' = the app UI itself is not embeddable elsewhere (clickjacking);
+		#  - object-src 'none', base-uri 'self' = no plugins, no <base> hijack;
+		#  - img-src also allows the replay origin (replay thumbnails/snapshots) + data:.
+		#  - img-src and media-src also allow the download origin: item thumbnails, pictures, audio
+		#    and video are served from there (never scripts, styles or frames).
+		#  - script-src 'wasm-unsafe-eval' lets the book viewer's own PDF engine (served from this
+		#    origin) compile its WebAssembly decoder. Scanned books store their pages as JPEG 2000,
+		#    which that decoder reads; without this every such page stays blank. It allows compiling
+		#    WebAssembly only: eval() and new Function() stay forbidden.
+		# DEVIATION from §4a: script-src/style-src keep 'unsafe-inline' because Next.js injects inline
+		# bootstrap + RSC-payload scripts with no nonce; tightening to nonce-based 'self' (Next
+		# middleware) is a tracked follow-up. The framing/base/object pins above are the real isolation
+		# and are strict.
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: {$IA_REPLAY_BASE_URL} {$IA_DOWNLOAD_BASE_URL}; media-src 'self' {$IA_DOWNLOAD_BASE_URL}; font-src 'self' data:; frame-src {$IA_REPLAY_BASE_URL}; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Cross-Origin-Opener-Policy same-origin
+		Referrer-Policy strict-origin-when-cross-origin
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		-Server
+	}
+
+	# An item's description as data (`/metadata/{item}`) is answered at this address too, as on
+	# archive.org, so tools pointed at the main address (`ia`, rclone's `endpoint`) work unchanged.
+	# It goes straight to the items service. The browser's sign-in cookie is NOT passed on: this
+	# address is where people are signed in, and a write here must carry its own access key.
+	@metadata path /metadata/*
+	reverse_proxy @metadata api:8080 {
+		header_up X-Ia-Client-Ip {client_ip}
+		header_up -Cookie
+	}
+
+	reverse_proxy web:3000 {
+		# Name the visitor to the web app, REPLACING whatever the caller sent so it cannot be
+		# forged. The web app passes it on with every call it makes to the API for that visitor,
+		# so those calls count against the visitor's own allowance (and the view counter tells
+		# visitors apart). See the DOWNLOAD block and deploy/README.md.
+		header_up X-Ia-Client-Ip {client_ip}
+	}
+}
+
+# ---- REPLAY origin ----------------------------------------------------------
+# pywb rewritten content. pywb's own defaults are built for a trusted single-origin
+# deploy and are unsafe cross-site (CONTRACT §5), so the edge overrides them:
+#  - host-pinned CSP on EVERY response (pywb only sets CSP on the mp_ modifier);
+#  - strip pywb's reflected CORS (ACAO + allow-credentials) so archived JS can't
+#    read credentialed cross-origin responses;
+#  - nosniff everywhere.
+{$IA_REPLAY_BASE_URL} {
+	encode zstd gzip
+
+	# Layout-specific hardening, chosen by the SAME switch the apps validate (IA_ORIGIN_ISOLATION).
+	# An unknown value names a snippet that does not exist, so Caddy refuses to start.
+	# MUST stay ABOVE the header block below: both are deferred, and deferred header blocks apply
+	# last-declared-first, so placed after it this snippet's added CSP would be overwritten
+	# (checked with a live Caddy: two Content-Security-Policy headers must come back).
+	import replay_isolation_{$IA_ORIGIN_ISOLATION:site}
+
+	header {
+		# Host-pinned CSP (replay-security §4b). default-src 'none' + explicit per-type allows, every
+		# source pinned to THIS replay origin so archived JS cannot exfiltrate/beacon a third party
+		# (egress containment — tighter than pywb's permissive default, which allows ws:/wss: to any
+		# host). 'unsafe-inline'/'unsafe-eval' are required for faithful replay (pywb wombat). The page
+		# may ONLY be framed by the app origin (our trusted shell); base-uri 'none' blocks <base>.
+		Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' {$IA_REPLAY_BASE_URL}; style-src 'unsafe-inline' {$IA_REPLAY_BASE_URL}; img-src {$IA_REPLAY_BASE_URL} data: blob:; media-src {$IA_REPLAY_BASE_URL} data: blob:; font-src {$IA_REPLAY_BASE_URL} data:; connect-src {$IA_REPLAY_BASE_URL}; frame-src {$IA_REPLAY_BASE_URL}; worker-src {$IA_REPLAY_BASE_URL} blob:; frame-ancestors {$IA_BASE_URL}; form-action {$IA_REPLAY_BASE_URL}; base-uri 'none'"
+		X-Content-Type-Options nosniff
+		# An archived page runs in a sandboxed frame, so its origin is opaque — and an opaque
+		# origin is never "same-site" or "same-origin" with anything. With either of those values
+		# the browser refuses the page its own pictures, style sheets and scripts (seen in Chrome:
+		# the page text shows, nothing else loads). Nothing here is served on the strength of a
+		# cookie, so another site embedding a picture from here gets only what it could fetch itself.
+		Cross-Origin-Resource-Policy cross-origin
+		Referrer-Policy no-referrer
+		# Captures are authz-scoped (per-capture visibility, §6) — don't let a shared cache serve them.
+		Cache-Control private
+		-Server
+	}
+
+	# Fonts are the one thing a page may only use with CORS: the sandboxed page's origin is
+	# opaque ("null"), so to the browser every font it loads from here is cross-origin, and
+	# without this header it drops the font and icon fonts show as boxes (Font Awesome, for
+	# one). No credentials are allowed with "*", and a font file shows another site nothing
+	# it could not fetch itself. Everything else stays CORS-less (reverse_proxy below).
+	@font path_regexp \.(?i:woff2?|ttf|otf|eot)$
+	header @font >Access-Control-Allow-Origin *
+
+	# The original bytes of a capture are never served from this address (where archived pages
+	# run): send such requests to the download address, which hands them out as inert downloads.
+	@rawcapture path_regexp ^/web/[0-9]{1,14}(id_|ir_|wacz_|zip_)/
+	redir @rawcapture {$IA_DOWNLOAD_BASE_URL}{uri} 307
+
+	# This address only serves archived pages into the frame of a Wayback page. Opened directly
+	# (the bare address, or a capture address without the frame marker) it would show the replay
+	# engine's own plain pages, so such visits go to the real Wayback pages instead.
+	@replayhome path / /web /web/
+	redir @replayhome {$IA_BASE_URL}/web 302
+	@unframed path_regexp ^/web/([0-9]{1,14}|[0-9]{0,14}\*)/
+	redir @unframed {$IA_BASE_URL}{uri} 302
+
+	# The "as sent" collection (pywb-config.yaml, sent_page.py) is only ever shown framed. Its
+	# raw bytes, its index and its bare pages are not served here: a capture's bytes are the
+	# download address's (the stored redirect, as it was), anything else goes to the Wayback pages.
+	@sentraw path_regexp ^/sent/[0-9]{1,14}(id_|ir_)/
+	respond @sentraw 404
+	@sentindex path_regexp ^/sent/(cdx|timemap)
+	respond @sentindex 404
+	@sentunframed path_regexp sentunframed ^/sent/([0-9]{1,14})/(.*)$
+	redir @sentunframed {$IA_BASE_URL}/web/{re.sentunframed.1}nr_/{re.sentunframed.2} 302
+	@senthome path /sent /sent/
+	redir @senthome {$IA_BASE_URL}/web 302
+
+	reverse_proxy pywb:8080 {
+		# Drop pywb's reflected CORS so a credentialed cross-site read is impossible.
+		header_down -Access-Control-Allow-Origin
+		header_down -Access-Control-Allow-Credentials
+		header_down -Access-Control-Allow-Headers
+		header_down -Access-Control-Allow-Methods
+		# STATS-01 defense-in-depth: never forward an inbound x-ia-client-ip (see the APP/DOWNLOAD
+		# blocks); pywb ignores it, but strip it uniformly at every public edge.
+		header_up -X-Ia-Client-Ip
+	}
+}
+
+# ---- DOWNLOAD origin --------------------------------------------------------
+# Untrusted raw bytes (id_/active files) + the /services/img thumbnail redirector,
+# both served by apps/api. The app sets `Content-Disposition` on /download in code —
+# `inline` only for passive media (raster images, audio, video, plain text), `attachment`
+# for everything else — plus `X-Content-Type-Options: nosniff`. Caddy must NOT strip
+# those; it only adds defense-in-depth headers and a locked-down CSP.
+{$IA_DOWNLOAD_BASE_URL} {
+	encode zstd gzip
+
+	header {
+		# Make bytes inert if ever rendered; nothing executes or frames from here (replay-security §4c).
+		# `?` = only when the app did not set one. /download sets its own per response: this same
+		# strict policy for attachments, and a no-script, no-sandbox variant with img/media 'self'
+		# for the passive media it serves inline (a sandboxed page cannot load its own file).
+		?Content-Security-Policy "default-src 'none'; sandbox; frame-ancestors 'none'"
+		X-Content-Type-Options nosniff
+		# Raw bytes are only ever their own item's download; never a cross-origin read/opener primitive.
+		# `?` default: /download relaxes this itself for the passive media the app embeds.
+		?Cross-Origin-Resource-Policy same-origin
+		Cross-Origin-Opener-Policy same-origin
+		Referrer-Policy no-referrer
+		# Login-gated / tokened downloads are authz-scoped (§4c) — keep them out of shared caches.
+		# `?` = a default only: restricted files and raw captures say "private, no-store"
+		# themselves, and that stricter answer must reach the browser unchanged.
+		?Cache-Control private
+		-Server
+	}
+
+	# A web capture as the original file ("export"): only these paths, only at THIS address, go to
+	# the web engine. It answers with a forced download and a header set that keeps the bytes
+	# inert, and in public mode refuses the same request arriving at any other address. Nothing
+	# else of the web engine (its /internal/ routes, its index) is reachable from outside.
+	@rawcapture path_regexp ^/web/[0-9]{1,14}(id_|ir_|wacz_|zip_)/
+	reverse_proxy @rawcapture web-engine:8081 {
+		# Name the visitor (replacing anything sent) so the engine can pace downloads per visitor.
+		header_up X-Ia-Client-Ip {client_ip}
+	}
+
+	# The items service has endpoints meant only for this archive's own web app. They also ask
+	# for a signature, but there is no reason for them to be reachable from outside at all.
+	@internal path /internal/*
+	respond @internal 404
+
+	reverse_proxy api:8080 {
+		# Name the visitor to the API. This REPLACES whatever the caller sent, so the header
+		# cannot be forged from outside; the API believes it only from this internal network
+		# (IA_TRUSTED_PROXIES). Rate limits and the view counter are per visitor because of it —
+		# without it every visitor looks like one address (this proxy's).
+		# {client_ip} is the direct peer, or the real visitor when a `trusted_proxies` global
+		# option is configured for a CDN in front of Caddy (see deploy/README.md).
+		header_up X-Ia-Client-Ip {client_ip}
+	}
+}

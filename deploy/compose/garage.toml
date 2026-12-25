@@ -1,0 +1,29 @@
+# Minimal single-node Garage config for local/self-host dev.
+# Production: run 3+ nodes across failure domains and raise replication_factor.
+# After first boot, create a key + bucket (see deploy/compose/README.md):
+#   garage layout assign -z dc1 -c 10G <node-id> && garage layout apply --version 1
+#   garage key create ia-foss-key
+#   garage bucket create ia-foss
+#   garage bucket allow --read --write ia-foss --key ia-foss-key
+
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+db_engine = "lmdb"
+
+replication_factor = 1
+
+rpc_bind_addr = "[::]:3901"
+rpc_public_addr = "127.0.0.1:3901"
+# Generate with: openssl rand -hex 32. The all-zero values in this file are placeholders: replace
+# both rpc_secret and admin_token before running the local-storage profile anywhere but your own machine.
+rpc_secret = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[s3_api]
+s3_region = "garage"
+api_bind_addr = "[::]:3900"
+root_domain = ".s3.garage.localhost"
+
+[admin]
+api_bind_addr = "[::]:3903"
+# Generate with: openssl rand -hex 32
+admin_token = "0000000000000000000000000000000000000000000000000000000000000000"

@@ -1,0 +1,23 @@
+# =============================================================================
+# IA-FOSS self-host (VPN-only) overlay for docker-compose.prod.yml.
+#
+# In self-host mode the three origins are http://<host>:PORT addresses (see
+# .env.selfhost.example), so Caddy listens on those plaintext ports INSTEAD of
+# 80/443. This overlay publishes them and drops the unused 80/443 bindings (so the
+# box's 80/443 stay free for anything else, e.g. an existing reverse proxy).
+#
+#   docker compose -f docker-compose.prod.yml -f docker-compose.selfhost.yml up -d
+#
+# Bind to the private interface only: set IA_BIND_ADDR to this host's tailnet IP in
+# .env (default 127.0.0.1 — safe, but reachable only from the host itself). The three
+# published ports MUST match the ports in IA_BASE_URL / IA_REPLAY_BASE_URL /
+# IA_DOWNLOAD_BASE_URL (Caddy's site addresses), i.e. 8081/8082/8083 by default.
+# =============================================================================
+name: ia-foss-prod
+
+services:
+  caddy:
+    ports: !override
+      - "${IA_BIND_ADDR:-127.0.0.1}:8081:8081"
+      - "${IA_BIND_ADDR:-127.0.0.1}:8082:8082"
+      - "${IA_BIND_ADDR:-127.0.0.1}:8083:8083"

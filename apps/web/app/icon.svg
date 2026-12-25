@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="IA-FOSS">
+  <rect width="64" height="64" rx="13" fill="#c22b20"/>
+  <g fill="#ffffff" transform="translate(32 32) scale(0.72) translate(-32 -32)">
+    <polygon points="32,6 60,20 4,20"/>
+    <rect x="6" y="22" width="52" height="4"/>
+    <rect x="11" y="28" width="5" height="23"/>
+    <rect x="22" y="28" width="5" height="23"/>
+    <rect x="37" y="28" width="5" height="23"/>
+    <rect x="48" y="28" width="5" height="23"/>
+    <rect x="5" y="53" width="54" height="5"/>
+  </g>
+</svg>

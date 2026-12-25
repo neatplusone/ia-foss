@@ -1,0 +1,4 @@
+# What building this package needs (pyproject.toml [build-system]); compiled into requirements.lock
+# so the image build fetches no unpinned build tools either.
+setuptools>=68
+wheel

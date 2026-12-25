@@ -1,0 +1,119 @@
+# Self-host development/infra stack for IA-FOSS.
+#
+# Brings up the backing services the app needs: Postgres, Redis, Garage (S3), and
+# pywb (replay). The app/api/worker/web containers are added as those apps land;
+# for now `docker compose up` gives a working data plane to develop against.
+#
+# NOT MinIO: its OSS community edition is archived/maintenance-only as of 2026.
+# Garage (Rust, AGPL) is the lightweight S3 default; swap S3_* env for any provider.
+
+name: ia-foss
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ia
+      POSTGRES_PASSWORD: ia
+      POSTGRES_DB: ia
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ia"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - ./data/redis:/data
+
+  garage:
+    image: dxflrs/garage:v1.0.1
+    restart: unless-stopped
+    # S3 API on 3900, admin on 3903. Config in garage.toml.
+    ports:
+      - "127.0.0.1:3900:3900"
+      - "127.0.0.1:3903:3903"
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - ./data/garage/meta:/var/lib/garage/meta
+      - ./data/garage/data:/var/lib/garage/data
+
+  pywb:
+    image: webrecorder/pywb:2.11.0
+    restart: unless-stopped
+    # Replay origin. In production this runs on a separate site behind Caddy.
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./pywb-config.yaml:/webarchive/config.yaml:ro
+      - ./pywb-templates:/webarchive/templates:ro
+      - ./data/pywb:/webarchive/collections
+      # Byte source for the committed `web` collection (A-S3), read-only. That collection's index is
+      # the web-engine's /internal/cdx, which is NOT part of this dev data plane — so the `web`
+      # collection is inert in dev (pywb still boots). See services/web/replay-pywb/README.md.
+      - ./data/warc:/data/warc:ro
+
+  # Dev mail sink. Mailpit (actively maintained) replaces MailHog, which is effectively
+  # dormant. Drop-in on the same ports — the app only needs something speaking SMTP on 1025 —
+  # and adds a REST API on the UI port (useful for asserting on verification mail in tests).
+  mailpit:
+    image: axllent/mailpit:v1.29.6
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1025:1025" # SMTP
+      - "127.0.0.1:8025:8025" # web UI + REST API
+
+  # Derive worker (CONTRACT §8, D24). This file is primarily the DATA PLANE, so the worker is
+  # OPT-IN behind the `app` profile: a plain `docker compose up` still brings up only
+  # postgres/redis/garage/pywb/mailpit, while `docker compose --profile app up worker` runs the
+  # BullMQ "derive" consumer. It reuses the api image (`node dist/worker.js`) and writes derivatives
+  # into ./data/blobs — the SAME blob dir the dev API (run via tsx) uses, so set IA_BLOB_DIR to a
+  # shared path there too. For a fully local loop, developers usually run it with tsx instead:
+  #   IA_DERIVE_ENABLED=1 DATABASE_URL=postgresql://ia:ia@127.0.0.1:5432/ia \
+  #     REDIS_URL=redis://127.0.0.1:6379 pnpm --filter @ia-foss/api exec tsx src/worker.ts
+  worker:
+    profiles: ["app"]
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+      target: runtime
+    image: ia-foss/api:dev
+    command: ["node", "dist/worker.js"]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://ia:ia@postgres:5432/ia?schema=public
+      REDIS_URL: redis://redis:6379
+      IA_MODE: self-host
+      IA_BASE_URL: http://localhost:3000
+      IA_REPLAY_BASE_URL: http://localhost:8080
+      IA_DOWNLOAD_BASE_URL: http://localhost:8090
+      IA_AUTH_SECRET: dev-secret-change-me-0000000000000000
+      S3_ENDPOINT: http://garage:3900
+      S3_REGION: garage
+      S3_BUCKET: ia-foss
+      S3_ACCESS_KEY_ID: dev
+      S3_SECRET_ACCESS_KEY: dev
+      S3_FORCE_PATH_STYLE: "true"
+      IA_BLOB_DIR: /data/blobs
+      IA_DERIVE_ENABLED: "1"
+      IA_DERIVE_CONCURRENCY: "2"
+      # Disk the working copies of sound files may take together while their waveform
+      # pictures are drawn (megabytes; also the largest file a waveform is made for).
+      IA_WAVEFORM_TEMP_MB: ${IA_WAVEFORM_TEMP_MB:-2048}
+    volumes:
+      - ./data/blobs:/data/blobs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started

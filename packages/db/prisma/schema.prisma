@@ -1,0 +1,783 @@
+// IA-FOSS — ITEMS + AUTH schema (TypeScript-owned; see docs/CONTRACT.md §0, §6, D13′/D24).
+//
+// This Prisma schema owns ONLY the `auth` and `items` Postgres schemas. The WEB engine
+// (captures/payloads/WARC segments/CDX) is Python-owned under a separate `web` schema with
+// its own migrations and is NOT modelled here — the engines never read each other's tables.
+//
+// Physical file bytes are immutable content-addressed blobs (SHA-256); `{identifier}/{filename}`
+// is the LOGICAL/export namespace only. Collections ARE items (mediatype=collection); membership
+// is via the multivalued `collection` metadata field (IA-faithful) — no separate collection table.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["multiSchema"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  schemas  = ["auth", "items"]
+}
+
+// ===========================================================================
+// AUTH schema (Better Auth compatible + tenancy)
+// ===========================================================================
+
+enum Role {
+  owner
+  admin
+  moderator
+  uploader
+  viewer
+
+  @@schema("auth")
+}
+
+model User {
+  id            String   @id @default(cuid())
+  name          String
+  email         String   @unique
+  /// Public handle for the profile page (/details/@{username}); unique, lowercase [a-z0-9_].
+  /// Nullable so pre-handle/seeded rows remain valid; new signups set it.
+  username      String?  @unique
+  /// Optional profile description shown on the public user page ("(no description yet)" when empty).
+  bio           String?
+  emailVerified Boolean  @default(false)
+  image         String?
+  role          Role     @default(viewer)
+  /// May import from archive.org without being staff. Given on the Users screen.
+  /// (The database itself refuses to delete or demote the last `owner`: trigger keep_an_owner.)
+  mayImport     Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  sessions     Session[]
+  accounts     Account[]
+  memberships  Membership[]
+  apiKeypairs  ApiKeypair[]
+  createdItems Item[]       @relation("ItemCreatedBy")
+  favorites    Favorite[]
+  reviews      Review[]
+  // A user's archive.org-style Lists (owned collections of items). Cascade-deleted with the user,
+  // mirroring how `favorites`/`reviews` are wired onto User so a deleted account leaves no orphans.
+  lists        List[]
+  quota        Quota?
+  retiredHandles RetiredHandle[]
+
+  @@map("user")
+  @@schema("auth")
+}
+
+/// A page address (@handle) someone used before. Never handed to anyone else: the old address
+/// keeps pointing at the same person, or at nobody once the account is deleted (userId null).
+model RetiredHandle {
+  handle    String   @id
+  userId    String?
+  retiredAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, retiredAt])
+  @@map("retired_handle")
+  @@schema("auth")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  userId    String
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("session")
+  @@schema("auth")
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  userId                String
+  accountId             String
+  providerId            String
+  accessToken           String?
+  refreshToken          String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  idToken               String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+  @@map("account")
+  @@schema("auth")
+}
+
+model Verification {
+  id         String   @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@map("verification")
+  @@schema("auth")
+}
+
+// Better-Auth `jwt` plugin keystore (JWKS). Enables issuing session JWTs the Next server
+// attaches to API calls and the Python WEB engine can validate (addendum §SESSION-02). The
+// plugin validates this table on first request, so it is gated behind IA_ENABLE_SESSION_JWT
+// until this migration is applied. `privateKey` is encrypted at rest with the auth secret.
+model Jwks {
+  id         String    @id @default(cuid())
+  publicKey  String
+  privateKey String
+  createdAt  DateTime  @default(now())
+  expiresAt  DateTime?
+  alg        String?
+  crv        String?
+
+  @@map("jwks")
+  @@schema("auth")
+}
+
+model Org {
+  id        String   @id @default(cuid())
+  slug      String   @unique
+  name      String
+  createdAt DateTime @default(now())
+
+  memberships Membership[]
+
+  @@map("org")
+  @@schema("auth")
+}
+
+model Membership {
+  id     String @id @default(cuid())
+  orgId  String
+  userId String
+  role   Role   @default(viewer)
+
+  org  Org  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, userId])
+  @@index([userId])
+  @@map("membership")
+  @@schema("auth")
+}
+
+/// ias3 credential. LOW auth verifies against `secretHash`; SigV2/V4 needs the
+/// recoverable `secretEnc` (encrypted at rest). Never store the raw secret. (CONTRACT §7)
+model ApiKeypair {
+  id         String    @id @default(cuid())
+  userId     String
+  accessKey  String    @unique
+  secretHash String
+  secretEnc  String
+  label      String?
+  scopes     String[]  @default([])
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("api_keypair")
+  @@schema("auth")
+}
+
+// ===========================================================================
+// ITEMS schema (archive.org-style item/files)
+// ===========================================================================
+
+enum MediaType {
+  texts
+  movies
+  audio
+  image
+  software
+  data
+  web
+  collection
+
+  @@schema("items")
+}
+
+enum Visibility {
+  public
+  unlisted
+  private
+
+  @@schema("items")
+}
+
+enum ItemState {
+  draft
+  active
+  darked
+
+  @@schema("items")
+}
+
+enum FileSource {
+  original
+  derivative
+
+  @@schema("items")
+}
+
+enum FileState {
+  uploading
+  complete
+  darked
+
+  @@schema("items")
+}
+
+enum DeriveStatus {
+  queued
+  running
+  completed
+  failed
+  canceled
+
+  @@schema("items")
+}
+
+enum TakedownStatus {
+  open
+  upheld
+  rejected
+
+  @@schema("items")
+}
+
+/// An item = IA identifier + multivalued metadata + logical files (+ revisions).
+/// Collections are items with mediatype=collection; membership via `collection` metadata.
+model Item {
+  id            String     @id @default(cuid())
+  /// IA identifier: [A-Za-z0-9._-]{3,100}, globally unique, case-sensitive (validated in app).
+  identifier    String     @unique
+  mediatype     MediaType  @default(data)
+  /// Nobody chose the mediatype (the upload sent none): the engine re-guesses it from the item's own
+  /// files whenever they change, until someone picks one on the Manage page.
+  mediatypeGuessed Boolean @default(false)
+  state         ItemState  @default(active)
+  visibility    Visibility @default(private)
+  itemSize      BigInt     @default(0)
+  /// Engagement counters (archive.org-style), denormalized for cheap display and maintained
+  /// alongside the Favorite rows / DownloadEvent log. Only incremented when the operator enables
+  /// the corresponding IA_STATS_* toggle; otherwise they stay 0 (privacy-respecting default).
+  viewCount     Int        @default(0)
+  favoriteCount Int        @default(0)
+  downloadCount Int        @default(0)
+  /// Number of reviews (archive.org-style), denormalized alongside the Review rows for cheap
+  /// display in result cards and the details header. Maintained by the review write path.
+  reviewCount   Int        @default(0)
+  /// Moderation darken marker (HTTP 451 — remove-without-delete). null = live; a timestamp = the
+  /// item is DARKENED and served `451 Unavailable For Legal Reasons` on every ITEMS read path AND
+  /// excluded from search/browse/collection listings (treated like non-public in the repo filters).
+  /// Set/cleared in the SAME transaction as the moderation Takedown's uphold/revert, maintained
+  /// in-step like the reviewCount/favoriteCount denormalization. PER-ITEM, keyed on this item's id
+  /// (D27): darkening NEVER auto-propagates to other items sharing an identical payload/blob
+  /// (content-wide exclusion is a separate, explicit action). Reversible — revert sets it back to null.
+  darkenedAt    DateTime?
+  createdById   String?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  createdBy      User?           @relation("ItemCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  metadata       MetadataField[]
+  files          ItemFile[]
+  revisions      FileRevision[]
+  tasks          DeriveTask[]
+  takedowns      Takedown[]
+  favoritedBy    Favorite[]
+  reviews        Review[]
+  // Back-relation for the user Lists this item appears in (archive.org "Add to list"). Cascade-
+  // deleted with the item, same wiring as `favoritedBy`/`reviews`, so removing an item drops its
+  // list memberships with no orphan `list_item` rows.
+  listItems      ListItem[]
+  downloadEvents DownloadEvent[]
+
+  @@index([mediatype])
+  @@index([state])
+  @@index([visibility])
+  @@index([createdById])
+  @@map("item")
+  @@schema("items")
+}
+
+/// Lossless, multivalued metadata (handles repeated subject/collection/creator…).
+/// Serialized to _meta.xml/JSON by a separate IA serializer that maps internal keys
+/// to IA wire names (e.g. licenseUrl -> licenseurl). (CONTRACT §6, D24)
+model MetadataField {
+  id     String @id @default(cuid())
+  itemId String
+  key    String
+  value  String
+  /// Preserves order of repeated values for deterministic serialization.
+  idx    Int    @default(0)
+
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  // one item's values for one field, in order (field filters, facets, first year/date)
+  @@index([itemId, key, idx])
+  @@index([key])
+  // NOT expressible here, created in migration 20261117150000: a HASH index on the value with
+  // case and surrounding white space removed, which field searches compare against.
+  // membership lookups: find items whose collection metadata == X. A HASH index on the value
+  // alone, not an ordered (key, value) one: ordered index entries have a size limit, and a long
+  // description would make the whole write fail. The key is checked on the few rows found.
+  @@index([value], type: Hash)
+  @@map("metadata_field")
+  @@schema("items")
+}
+
+/// Logical file within an item (stable public URL `{identifier}/{filename}`), pointing at
+/// its current revision. Overwrites create new revisions (D24).
+model ItemFile {
+  id                String  @id @default(cuid())
+  itemId            String
+  filename          String
+  /// Per-file download counter (archive.org shows downloads per file). Maintained with the
+  /// DownloadEvent log; only incremented when the operator enables download stats.
+  downloadCount     Int     @default(0)
+  currentRevisionId String? @unique
+
+  item            Item           @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  currentRevision FileRevision?  @relation("CurrentRevision", fields: [currentRevisionId], references: [id], onDelete: SetNull)
+  revisions       FileRevision[] @relation("FileRevisions")
+
+  @@unique([itemId, filename])
+  @@index([itemId])
+  @@map("item_file")
+  @@schema("items")
+}
+
+/// A WARC file revision whose pages the web archive was asked to show (CONTRACT §11.1). One row
+/// per revision: `id` is the source id the web archive knows it by. `generation` goes up at every
+/// change of what is wanted, so the web archive never acts on an older message after a newer one.
+model WebSource {
+  id          String   @id @default(cuid())
+  itemId      String
+  fileId      String
+  revisionId  String   @unique
+  sha256      String
+  size        BigInt
+  generation  Int      @default(1)
+  /// publish | withdraw | forget
+  desired     String   @default("publish")
+  visibility  String   @default("private")
+  /// The web archive's last answer: missing, receiving, stored, indexing, ready, published,
+  /// withdrawn, failed, gone; "unreached" when it could not be asked.
+  webState    String   @default("unreached")
+  pages       Int?
+  note        String?
+  sendTries   Int      @default(0)
+  /// The generation the web archive last confirmed, and when (shown pages must be confirmed again
+  /// within its lease, or they go out of view).
+  ackGeneration Int      @default(0)
+  ackAt         DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([itemId])
+  @@index([desired])
+  @@map("web_source")
+  @@schema("items")
+}
+
+/// An immutable revision of a logical file. Bytes live in content-addressed storage
+/// keyed by payloadSha256; checksums carry all forms IA emits in _files.xml.
+model FileRevision {
+  id            String     @id @default(cuid())
+  itemId        String
+  fileId        String
+  revision      Int        @default(1)
+  source        FileSource @default(original)
+  payloadSha256 String // hex; content address of the bytes
+  md5           String // hex (IA)
+  sha1          String // hex (IA)
+  crc32         String? // hex
+  size          BigInt
+  format        String? // PRONOM id / media type
+  mtime         DateTime?
+  /// Per-file descriptive fields kept from an import (title, track, length, artist, ...): a small
+  /// flat object of short strings, allow-listed by the importer. Null when there are none.
+  fileMeta      Json?
+  derivedFromId String?
+  state         FileState  @default(uploading)
+  createdAt     DateTime   @default(now())
+  /// The account that sent these bytes (an upload with its key, or the import it asked for).
+  /// Null for revisions made here (derived files) and for those from before this was recorded.
+  uploadedById  String?
+
+  item        Item           @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  file        ItemFile       @relation("FileRevisions", fields: [fileId], references: [id], onDelete: Cascade)
+  derivedFrom FileRevision?  @relation("Derivation", fields: [derivedFromId], references: [id], onDelete: SetNull)
+  derivatives FileRevision[] @relation("Derivation")
+  currentOf   ItemFile?      @relation("CurrentRevision")
+
+  @@unique([fileId, revision])
+  @@index([itemId])
+  @@index([payloadSha256])
+  /// Deleting a revision clears derivedFromId on the copies made from it: without this index each
+  /// deleted revision read the whole table (an item of 62,500 files could not be deleted in 120 s).
+  @@index([derivedFromId])
+  @@map("file_revision")
+  @@schema("items")
+}
+
+/// Derive task row (mirrors IA catalog rows). A task must not publish against a
+/// replaced input revision. (CONTRACT §6/§8, D24)
+model DeriveTask {
+  id            String       @id @default(cuid())
+  taskId        BigInt       @unique @default(autoincrement())
+  itemId        String
+  cmd           String
+  module        String
+  moduleVersion String
+  inputRevision String?
+  status        DeriveStatus @default(queued)
+  attempts      Int          @default(0)
+  priority      Int          @default(0)
+  resourceClass String       @default("cpu")
+  fencingToken  BigInt?
+  leaseExpires  DateTime?
+  submittime    DateTime     @default(now())
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  error         String?
+
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([itemId])
+  @@map("derive_task")
+  @@schema("items")
+}
+
+/// Item-level takedown / darkening without delete (HTTP 451 + audit). URL/item exclusion
+/// is distinct from content-wide (payload) exclusion — not auto-propagated (D27).
+model Takedown {
+  id            String         @id @default(cuid())
+  itemId        String?
+  target        String
+  reason        String
+  reporterEmail String?
+  status        TakedownStatus @default(open)
+  actor         String?
+  createdAt     DateTime       @default(now())
+
+  item Item? @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([itemId])
+  @@index([status])
+  @@map("takedown")
+  @@schema("items")
+}
+
+model Quota {
+  id           String   @id @default(cuid())
+  userId       String   @unique
+  /// Committed logical storage attributed to the user: the sum of their items' `itemSize`
+  /// (Σ current complete revision sizes, CONTRACT §6.1). Maintained as a cache of that truth —
+  /// recomputed from the owner's items on every seal/delete under the row lock, so it never drifts.
+  storageBytes BigInt   @default(0)
+  /// Outstanding STAGED reservations for this user's in-flight uploads (addendum §SESSION-04):
+  /// bytes reserved BEFORE a content-addressed blob is sealed and RELEASED on failure. The upload
+  /// admission test is `storageBytes + reservedBytes + charge <= cap`, so a reservation makes an
+  /// in-flight upload visible to concurrent checks and lets a doomed one be rejected before it
+  /// writes a blob. Converted into `storageBytes` on a successful commit. An abrupt process death
+  /// can leak a reservation (it only ever causes over-conservative DENIALS, never an over-quota
+  /// admission); a periodic reconciler (§8.5) zeroes stale reservations.
+  reservedBytes BigInt  @default(0)
+  monthlyUsage Int      @default(0)
+  updatedAt    DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("quota")
+  @@schema("items")
+}
+
+/// A user's favorite (star) of an item. `Item.favoriteCount` denormalizes the row count for
+/// cheap display and is maintained together with these rows. The profile page's Favorites tab
+/// reads these; the star is only writable by an authenticated user (archive.org "Favorite").
+model Favorite {
+  id        String   @id @default(cuid())
+  userId    String
+  itemId    String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, itemId])
+  @@index([userId])
+  @@index([itemId])
+  @@map("favorite")
+  @@schema("items")
+}
+
+/// A user's review of an item (archive.org-style): a 1–5 star rating plus a title and body.
+/// One review per (user, item) — writing again edits the existing row (upsert). Display + writes
+/// are gated by the operator's IA_ENABLE_REVIEWS toggle; the denormalized Item.reviewCount is the
+/// fast display path, recomputed on each write.
+model Review {
+  id        String   @id @default(cuid())
+  userId    String
+  itemId    String
+  /// 1–5 stars (validated in the app before write).
+  rating    Int
+  title     String
+  body      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, itemId])
+  @@index([itemId])
+  @@index([userId])
+  @@map("review")
+  @@schema("items")
+}
+
+/// A user's named List of items (archive.org "Add to list" / profile "Lists" tab). A List is owned
+/// by exactly one user and is PRIVATE to that owner today: `visibility` is reserved for a future
+/// public-lists feature but only `"private"` is used now, so every read path scopes by `userId` and
+/// no cross-user exposure is possible. Membership rows live in `ListItem`; there is no denormalized
+/// count (unlike Favorite/Review) because a List's item count is read per-owner on demand, not shown
+/// on the shared item page, so it needs no hot-path counter kept in lock-step.
+model List {
+  id          String   @id @default(cuid())
+  userId      String
+  title       String
+  description String?
+  /// Reserved for future public lists; only "private" is written/honored today (see model doc).
+  visibility  String   @default("private")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items ListItem[]
+
+  @@index([userId])
+  @@map("list")
+  @@schema("items")
+}
+
+/// Membership of an item in a List (archive.org list entry). `@@unique([listId, itemId])` makes
+/// "add" idempotent (a repeat add is absorbed by the constraint, mirroring Favorite's unique-key
+/// idempotency). Both sides cascade-delete: dropping a List or an Item removes its entries, so there
+/// are never orphan rows. The item identity is the Item's cuid (`itemId`), resolved from the IA
+/// identifier at write time exactly as Favorite does.
+model ListItem {
+  id        String   @id @default(cuid())
+  listId    String
+  itemId    String
+  createdAt DateTime @default(now())
+
+  list List @relation(fields: [listId], references: [id], onDelete: Cascade)
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([listId, itemId])
+  @@index([listId])
+  @@index([itemId])
+  @@map("list_item")
+  @@schema("items")
+}
+
+/// One row per file download — the fine-grained basis for per-file and time-series download
+/// stats. Written ONLY when the operator enables download stats (IA_STATS_*); the denormalized
+/// counters (Item.downloadCount, ItemFile.downloadCount) are the fast display path.
+model DownloadEvent {
+  id        String   @id @default(cuid())
+  itemId    String
+  filename  String
+  createdAt DateTime @default(now())
+
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([itemId])
+  @@index([createdAt])
+  @@map("download_event")
+  @@schema("items")
+}
+
+/// An import of one archive.org item, started from the web page. `requestedById` is a plain id
+/// (no relation): the record outlives the account.
+model ItemImportJob {
+  id            String    @id @default(cuid())
+  identifier    String
+  requestedById String
+  /// queued | running | done | failed | canceled
+  status        String    @default("queued")
+  originalsOnly Boolean   @default(false)
+  /// A collection here the imported item is put into (chosen by an administrator), or null.
+  intoCollection String?
+  /// Asked for by staff: may add to an item someone else owns.
+  asStaff       Boolean   @default(false)
+  visibility    String    @default("public")
+  filesTotal    Int       @default(0)
+  filesDone     Int       @default(0)
+  filesFailed   Int       @default(0)
+  bytesTotal    BigInt    @default(0)
+  bytesDone     BigInt    @default(0)
+  /// While running: the files downloading now, `[{name, size, got, bps}]` (size may be null).
+  activeFiles   Json?
+  note          String?
+  createdAt     DateTime  @default(now())
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  /// Set when this import is one of the uploads of an archive.org account being brought in.
+  accountImportId String?
+
+  @@index([status, createdAt])
+  @@index([requestedById, createdAt])
+  @@index([accountImportId, createdAt])
+  @@map("item_import_job")
+  @@schema("items")
+}
+
+/// Everything one archive.org account uploaded, brought in as ordinary item imports (rows of
+/// ItemImportJob that point here). One row per person and account; checking again reuses it.
+/// The counts are those of the latest check. `requestedById` is a plain id (no relation).
+model AccountImport {
+  id             String    @id @default(cuid())
+  /// The account's name as archive.org spells it, without the leading `@`.
+  handle         String
+  /// The same in lower case: what makes an account "the same one".
+  handleKey      String
+  requestedById  String
+  asStaff        Boolean   @default(false)
+  originalsOnly  Boolean   @default(false)
+  /// A collection here every imported item is put into (chosen by an administrator), or null.
+  intoCollection String?
+  visibility     String    @default("public")
+  /// queued | listing | importing | done | incomplete | failed | canceled
+  status         String    @default("queued")
+  /// Uploads archive.org listed (collections left out).
+  found          Int       @default(0)
+  alreadyHere    Int       @default(0)
+  imported       Int       @default(0)
+  /// Could not be fetched (the note says which and why).
+  missing        Int       @default(0)
+  /// How many entries archive.org said the account's list has (collections included).
+  listed         Int       @default(0)
+  /// Set when the list from archive.org did not arrive whole, so some uploads were not looked
+  /// at: too-many | slow-down | broke-off | ended-early.
+  cutShort       String?
+  /// Why the remaining items were not started: quota | slow-down.
+  stoppedWhy     String?
+  note           String?
+  createdAt      DateTime  @default(now())
+  /// When the latest check was asked for; its item imports are the ones created since.
+  checkStartedAt DateTime  @default(now())
+  /// When archive.org last answered with the list of uploads.
+  lastCheckedAt  DateTime?
+  finishedAt     DateTime?
+
+  @@unique([requestedById, handleKey])
+  @@index([status, checkStartedAt])
+  @@map("account_import")
+  @@schema("items")
+}
+
+/// A person's own archive.org upload keys, used to send their items there. The secret is sealed
+/// with this archive's secret (core `secret-box`). The row goes with the account (a database
+/// foreign key with ON DELETE CASCADE, declared in the migration).
+model ArchiveOrgAccount {
+  userId       String   @id
+  accessKey    String
+  secretSealed String
+  /// What archive.org called the account when the keys were checked (shown back to the person).
+  label        String?
+  createdAt    DateTime @default(now())
+
+  @@map("archive_org_account")
+  @@schema("items")
+}
+
+/// An item being sent to archive.org for its owner.
+model ItemPushJob {
+  id            String    @id @default(cuid())
+  identifier    String
+  requestedById String
+  /// queued | running | done | failed | canceled
+  status        String    @default("queued")
+  /// Also remove files on archive.org that this item does not have.
+  removeExtra   Boolean   @default(false)
+  filesTotal    Int       @default(0)
+  filesDone     Int       @default(0)
+  filesFailed   Int       @default(0)
+  filesRemoved  Int       @default(0)
+  bytesTotal    BigInt    @default(0)
+  bytesDone     BigInt    @default(0)
+  note          String?
+  createdAt     DateTime  @default(now())
+  startedAt     DateTime?
+  finishedAt    DateTime?
+
+  @@index([status, createdAt])
+  @@index([identifier, createdAt])
+  @@map("item_push_job")
+  @@schema("items")
+}
+
+/// A request from the public to stop showing saved web pages. It only waits for staff; it hides
+/// nothing by itself. `visitor` is a fingerprint of where it came from (for limits), never the
+/// address itself. `contact` is shown to staff only.
+model WebRemovalRequest {
+  id        String    @id @default(cuid())
+  address   String
+  /// page | site
+  extent    String    @default("page")
+  /// owner | about_me | other
+  relation  String
+  reason    String
+  contact   String?
+  visitor   String
+  /// open | accepted | declined
+  status    String    @default("open")
+  decidedBy String?
+  decidedAt DateTime?
+  note      String?
+  createdAt DateTime  @default(now())
+
+  @@index([status, createdAt])
+  @@index([visitor, createdAt])
+  @@map("web_removal_request")
+  @@schema("items")
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actor     String?
+  action    String
+  target    String?
+  detail    Json     @default("{}")
+  createdAt DateTime @default(now())
+
+  @@index([action])
+  @@index([createdAt])
+  @@map("audit_log")
+  @@schema("items")
+}

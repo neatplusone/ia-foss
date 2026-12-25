@@ -1,0 +1,157 @@
+{
+  "created": 1794509984,
+  "d1": "ia600506.us.archive.org",
+  "d2": "ia800506.us.archive.org",
+  "dir": "/24/items/ready-for-setup-non-window-store",
+  "server": "ia800506.us.archive.org",
+  "item_size": 1870939711,
+  "item_last_updated": 1775302423,
+  "metadata": {
+    "identifier": "ready-for-setup-non-window-store",
+    "mediatype": "software",
+    "collection": "open_source_software",
+    "description": "this is a non windows store download of the moto ready for assistant these are all of the downloads that i have at the moment sorry if its not the one you are looking for",
+    "scanner": "Internet Archive HTML5 Uploader 1.7.0",
+    "subject": [
+      "moto",
+      "ready for assistant",
+      "software"
+    ],
+    "title": "Moto/Motorola Ready For / Smart Connect  Setup Non Windows store",
+    "uploader": "user@example.com",
+    "publicdate": "2023-12-01 08:42:51",
+    "addeddate": "2023-12-01 08:42:51",
+    "curation": "[curator]redacted@example.com[/curator][date]20231201084659[/date][comment]checked for malware[/comment]"
+  },
+  "files": [
+    {
+      "name": "ReadyFor_setup_05.0.0.009.000.exe",
+      "source": "original",
+      "mtime": "1701420115",
+      "size": "201279728",
+      "md5": "d24153718a5f22dcc8dd38488b367dd9",
+      "crc32": "f8e2a5e2",
+      "sha1": "d1338c72712da6be0b1685c94d08b6f448914b33",
+      "format": "Windows Executable"
+    },
+    {
+      "name": "ReadyFor_setup_06.0.0.019.000.exe",
+      "source": "original",
+      "mtime": "1723446362",
+      "size": "232931392",
+      "md5": "464ad0f6c931d18bb1c6e224d435ada2",
+      "crc32": "5abc7fb9",
+      "sha1": "a056298f463d377212f3ad6637e126179008e30b",
+      "format": "Windows Executable"
+    },
+    {
+      "name": "ReadyFor_setup_3.5.35.exe",
+      "source": "original",
+      "mtime": "1701425372",
+      "size": "184516232",
+      "md5": "73a975fa215f2ac870272418e37728b8",
+      "crc32": "92d6596c",
+      "sha1": "f76751a766e8fa3c5510bbb795da0b0687f7b4a3",
+      "format": "Windows Executable"
+    },
+    {
+      "name": "ReadyFor_setup_4.0.12.exe",
+      "source": "original",
+      "mtime": "1701421963",
+      "size": "190181112",
+      "md5": "fd41674611a8d75f087740b1e18ed3d3",
+      "crc32": "0a11108b",
+      "sha1": "0b4483e2e3de7f6e7129ae7390d58e8deb29369c",
+      "format": "Windows Executable"
+    },
+    {
+      "name": "ReadyFor_setup_4.0.13.exe",
+      "source": "original",
+      "mtime": "1701423681",
+      "size": "190180720",
+      "md5": "e3f729a6bda0e50e39c0ee57bc903361",
+      "crc32": "a23aff33",
+      "sha1": "eda2282ddd9f6e4bb51c8df9c766d220b4a8df65",
+      "format": "Windows Executable"
+    },
+    {
+      "name": "SmartConnect_setup_07.0.0.012.000.exe",
+      "source": "original",
+      "mtime": "1723444268",
+      "size": "286655808",
+      "md5": "084dbff4552c141f1b2f27c2dc62f0f7",
+      "crc32": "535557f7",
+      "sha1": "f2c36bbbdf9e0de82c2a5dc5d0b052d1f06210bc",
+      "format": "Windows Executable"
+    },
+    {
+      "name": "SmartConnect_setup_07.0.0.018.000.exe",
+      "source": "original",
+      "mtime": "1723441745",
+      "size": "357811432",
+      "md5": "e1d4ce8a56c42bc87ea0580f19fe4758",
+      "crc32": "bed461b1",
+      "sha1": "3902ba3d3899735912fa7827d1e446ef3ea4ff2e",
+      "format": "Windows Executable"
+    },
+    {
+      "name": "SmartConnect_setup_09.0.1.002.000.exe",
+      "source": "original",
+      "mtime": "1773856386",
+      "size": "227306120",
+      "md5": "b8f1d9eab24728cdef194bdee81eda09",
+      "crc32": "66c38cf4",
+      "sha1": "81c0733357eee6d68c587cd72e4df7c3f27a18c8",
+      "format": "Windows Executable"
+    },
+    {
+      "name": "ready-for-setup-non-window-store_archive.torrent",
+      "source": "metadata",
+      "btih": "0ec38994bbca6fe12421477404399b1f381360ad",
+      "mtime": "1775302423",
+      "size": "38859",
+      "md5": "338b80335591066fde33361556ed7df5",
+      "crc32": "dc4d6c50",
+      "sha1": "52bd9b6bac2ffc9acd318e77b178154677717e53",
+      "format": "Archive BitTorrent"
+    },
+    {
+      "name": "ready-for-setup-non-window-store_files.xml",
+      "source": "original",
+      "format": "Metadata",
+      "md5": "2b4fde2ad0f7868da9fbbccd00904e25",
+      "summation": "md5"
+    },
+    {
+      "name": "ready-for-setup-non-window-store_meta.sqlite",
+      "source": "original",
+      "mtime": "1773856397",
+      "size": "36864",
+      "md5": "4196d671e0f16b50c6020c400cac7016",
+      "crc32": "d5a69a80",
+      "sha1": "9aca038cfef9df519f3c349f0c5d0a0e0a646dc0",
+      "format": "Metadata"
+    },
+    {
+      "name": "ready-for-setup-non-window-store_meta.xml",
+      "source": "original",
+      "mtime": "1722904668",
+      "size": "907",
+      "md5": "f07bb180c428d94dc47857f1e1fe26c9",
+      "crc32": "662fd207",
+      "sha1": "c98fa3ee68f6ea79f22f9f3d3439c7aee9ed173f",
+      "format": "Metadata"
+    },
+    {
+      "name": "ready-for-setup-non-window-store_reviews.xml",
+      "source": "original",
+      "mtime": "1775302413",
+      "size": "537",
+      "md5": "04e5dff11a52c2f29e992995579a4843",
+      "crc32": "1e5a39a2",
+      "sha1": "23d0dfa4368034c14dc9ab757dcd6723c349adb8",
+      "format": "Metadata"
+    }
+  ],
+  "files_count": 13
+}
