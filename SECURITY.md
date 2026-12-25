@@ -35,5 +35,5 @@ needs coordination on the IA-FOSS side.
 
 ## Supported versions
 
-Only the latest tagged release (and current `main`) is supported. Please confirm a bug
+There are no versioned releases; only the latest `main` is supported. Please confirm a bug
 against current `main` before reporting.
